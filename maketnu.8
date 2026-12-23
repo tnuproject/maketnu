@@ -1,0 +1,91 @@
+.Dd December 23, 2026
+.Dt MAKETNU 8
+.Os FreeTNU
+.Sh NAME
+.Nm maketnu
+.Nd build a bootable distribution from FreeTNU
+.Sh SYNOPSIS
+.Nm
+.Cm init
+.Ar directory
+.Op Fl p Ar profile
+.Nm
+.Cm check
+.Ar directory
+.Nm
+.Cm build
+.Ar directory
+.Op Fl k
+.Op Fl b Ar iso
+.Op Fl o Ar directory
+.Op Fl r Ar repository
+.Op Fl w Ar directory
+.Nm
+.Cm profiles
+.Sh DESCRIPTION
+.Nm
+makes an ISO image from a
+.Em profile :
+a directory with
+.Pa profile.conf ,
+and optionally
+.Pa packages ,
+.Pa overlay/ ,
+.Pa permissions ,
+.Pa customize.sh
+and
+.Pa limine.conf .
+.Bl -tag -width indent
+.It Cm init
+Start a profile as a copy of an example,
+.Cm minimal
+unless
+.Fl p
+names another.
+.It Cm check
+Look for mistakes without building.
+.It Cm build
+Build the image; this needs root.
+.Bl -tag -width indent
+.It Fl b Ar iso
+The base image: a file or an address, in place of the release that
+.Pa profile.conf
+names.
+No checksum is known for it.
+.It Fl k
+Keep the unpacked system in the work directory.
+.It Fl o Ar directory
+Where the image goes; the default is
+.Pa out .
+.It Fl r Ar repository
+A line of
+.Pa /etc/tpkg/sources.list
+to install packages from, in place of those of the base.
+It is not kept in the image.
+.It Fl w Ar directory
+The work directory; the default is
+.Pa work .
+Downloads stay in its
+.Pa cache .
+.El
+.It Cm profiles
+List the examples.
+.El
+.Pp
+The keys of
+.Pa profile.conf
+are explained in the examples and in
+.Pa /usr/share/doc/maketnu/README.md .
+.Sh FILES
+.Bl -tag -width indent
+.It Pa /usr/share/maketnu/profiles
+The examples.
+.El
+.Sh EXIT STATUS
+0 if the image was made, or no mistake was found; 1 if not; 2 for a wrong use of the command.
+.Sh EXAMPLES
+.Dl maketnu init mine
+.Dl sudo maketnu build mine
+.Sh SEE ALSO
+.Xr sysinstall 8 ,
+.Xr tpkg 8

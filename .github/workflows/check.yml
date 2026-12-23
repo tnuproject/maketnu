@@ -1,0 +1,10 @@
+name: check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -s sh -e SC2015,SC2046,SC2086 maketnu
+      - run: for p in profiles/*; do sh ./maketnu check "$p"; done
+      - run: sh ./maketnu init /tmp/x -p i3 && sh ./maketnu check /tmp/x

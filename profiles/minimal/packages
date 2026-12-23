@@ -1,0 +1,4 @@
+# One package a line; -NAME removes a package of the base.
+# `tpkg search WORD` finds them.
+htop
+tmux

@@ -1,0 +1,2 @@
+# PATH OWNER:GROUP MODE   (files of the overlay belong to root with the modes they have here)
+#/etc/secret.conf root:root 600

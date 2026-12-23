@@ -1,0 +1,354 @@
+#!/bin/sh
+# maketnu: build your own bootable FreeTNU image from a profile.
+#
+# The base system (kernel, drivers, userland) comes from an official FreeTNU
+# ISO; the profile says which packages to add or remove, which files to lay
+# over it, what to run inside, and what the result is called.
+#
+# BSD 2-Clause license, see LICENSE.
+set -eu
+
+VERSION=1.0.0
+RELEASES=${MAKETNU_RELEASES:-https://github.com/tnuproject/freetnu/releases}
+LIB=${MAKETNU_LIB:-}
+me=$(basename "$0")
+
+say()  { printf '\033[1;36m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '\033[1;33m%s: warning:\033[0m %s\n' "$me" "$*" >&2; }
+die()  { printf '\033[1;31m%s:\033[0m %s\n' "$me" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<U
+maketnu $VERSION - make a FreeTNU distribution of your own
+
+  $me init DIRECTORY [-p PROFILE]        start a profile from one of the examples
+  $me check DIRECTORY                    look for mistakes in a profile
+  $me build DIRECTORY [options]          build the ISO (as root)
+  $me profiles                           list the example profiles
+
+Options of build:
+  -o DIRECTORY   where the ISO goes (default: out)
+  -w DIRECTORY   where the work happens (default: work); needs about four
+                 times the size of the result
+  -b ISO         base image: a file or a URL, instead of the profile's
+  -r REPOSITORY  package repository instead of the base's (file:, http: or https:)
+  -k             keep the work directory
+U
+}
+
+# ---------------------------------------------------------------- profile
+
+# conf KEY DEFAULT: a value of profile.conf (KEY = VALUE, # comments). The file
+# is read, never run.
+conf() {
+    v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$PROFILE/profile.conf" | sed 's/[[:space:]]#.*$//;s/[[:space:]]*$//;s/^"\(.*\)"$/\1/' | tail -n 1)
+    if [ -n "$v" ]; then printf '%s' "$v"; else printf '%s' "$2"; fi
+}
+
+# list FILE: its words, without comments
+list() { if [ -f "$1" ]; then sed 's/#.*$//' "$1" | tr -s ' \t\n' '\n\n\n' | sed '/^$/d'; fi; }
+
+KEYS="name title version codename variant homepage base base_version hostname timezone locale keymaps cmdline timeout compress root_password user user_password services_on services_off updates"
+
+check_profile() {
+    bad=0
+    err() { printf '%s\n' "$PROFILE: $*" >&2; bad=1; }
+    [ -f "$PROFILE/profile.conf" ] || die "$PROFILE: no profile.conf here ($me init makes a profile)"
+    for k in $(sed -n 's/^[[:space:]]*\([A-Za-z_]*\)[[:space:]]*=.*/\1/p' "$PROFILE/profile.conf"); do
+        case " $KEYS " in *" $k "*) ;; *) err "profile.conf: unknown key '$k'" ;; esac
+    done
+    n=$(conf name "")
+    case "$n" in "") err "profile.conf: no name" ;; *[!a-z0-9._-]*) err "profile.conf: name '$n': only a-z, 0-9, '.', '_' and '-'" ;; esac
+    case "$(conf version "")" in "") err "profile.conf: no version" ;; *[!A-Za-z0-9._+-]*) err "profile.conf: version: only letters, digits, '.', '_', '+' and '-'" ;; esac
+    case "$(conf base minimal)" in minimal | server | kde-desktop) ;; *) err "profile.conf: base must be minimal, server or kde-desktop" ;; esac
+    case "$(conf compress auto)" in auto | gzip | none) ;; *) err "profile.conf: compress must be auto, gzip or none" ;; esac
+    for p in $(list "$PROFILE/packages"); do case "$p" in *[!A-Za-z0-9._+-]*) err "packages: '$p' is not a package name" ;; esac; done
+    if [ -f "$PROFILE/permissions" ]; then
+        sed 's/#.*$//' "$PROFILE/permissions" | while read -r p o m rest; do
+            [ -n "$p" ] || continue
+            case "$p" in /*) ;; *) echo "$p: must begin with /" ;; esac
+            case "$o" in *:*) ;; *) echo "$p: owner must be user:group" ;; esac
+            case "$m" in "" | *[!0-7]*) echo "$p: mode must be octal" ;; esac
+            [ -z "$rest" ] || echo "$p: too many words"
+        done > "${TMPDIR:-/tmp}/maketnu.$$"
+        while read -r l; do err "permissions: $l"; done < "${TMPDIR:-/tmp}/maketnu.$$"
+        rm -f "${TMPDIR:-/tmp}/maketnu.$$"
+    fi
+    case "$(conf user liveuser)" in [!a-z_]* | *[!a-z0-9_-]*) err "profile.conf: user: small letters, digits, '_' and '-' only, a letter first" ;; esac
+    if [ -f "$PROFILE/customize.sh" ]; then sh -n "$PROFILE/customize.sh" || err "customize.sh: syntax error"; fi
+    return $bad
+}
+
+lib() {
+    if [ -n "$LIB" ]; then echo "$LIB"; return; fi
+    for d in "$(dirname "$0")" /usr/share/maketnu; do if [ -d "$d/profiles" ]; then echo "$d"; return; fi; done
+    die "the example profiles are missing"
+}
+
+# ---------------------------------------------------------------- build
+
+need() {
+    for t in "$@"; do command -v "$t" > /dev/null 2>&1 || miss="${miss:-} $t"; done
+    [ -z "${miss:-}" ] && return
+    if command -v tpkg > /dev/null 2>&1; then
+        say "Installing the tools this needs:$miss"
+        tpkg install -y $miss || die "could not install$miss"
+    else die "missing tools:$miss"; fi
+}
+
+fetch() { curl -fL --retry 3 --connect-timeout 15 -A "maketnu/$VERSION" --progress-bar -o "$2.part" "$1" && mv "$2.part" "$2"; }
+
+# the base ISO: -b, or the release the profile names; the result is in $ISO
+get_base() {
+    src=$1
+    case "$src" in
+    "")
+        ed=$(conf base minimal); v=$(conf base_version latest)
+        if [ "$v" = latest ]; then
+            v=$(curl -fsIL -A "maketnu/$VERSION" -o /dev/null -w '%{url_effective}' "$RELEASES/latest") || die "cannot reach $RELEASES"
+            v=${v##*/v}
+        fi
+        f="FreeTNU-$v-x86_64-$ed.iso"
+        ISO="$CACHE/$f"
+        if [ ! -f "$ISO" ]; then
+            say "Downloading $f"
+            fetch "$RELEASES/download/v$v/$f" "$ISO" || die "cannot download $f"
+        fi
+        # the release's checksums come over HTTPS from the same place
+        curl -fsSL -A "maketnu/$VERSION" -o "$CACHE/SHA256SUMS-$v" "$RELEASES/download/v$v/SHA256SUMS" || die "cannot download the checksums of $v"
+        want=$(sed -n "s/^\([0-9a-f]\{64\}\)[ *]*$f\$/\1/p" "$CACHE/SHA256SUMS-$v")
+        have=$(sha256sum "$ISO" | cut -d' ' -f1)
+        if [ -z "$want" ] || [ "$want" != "$have" ]; then rm -f "$ISO"; die "$f does not match its checksum: removed, try again"; fi
+        ;;
+    http://* | https://*)
+        ISO="$CACHE/$(basename "$src")"
+        if [ ! -f "$ISO" ]; then say "Downloading $(basename "$src")"; fetch "$src" "$ISO" || die "cannot download $src"; fi
+        ;;
+    *) ISO=$src; [ -f "$ISO" ] || die "$ISO: no such file" ;;
+    esac
+    info "base: $(basename "$ISO")"
+}
+
+mounted=""
+unmount_all() {
+    for m in $mounted; do umount "$m" 2> /dev/null || true; done
+    mounted=""
+}
+bind() { mkdir -p "$2"; mount --bind "$1" "$2" || die "cannot mount $1 in the new system"; mounted="$2 $mounted"; }
+
+# run a command inside the new system
+inside() { chroot "$ROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM="${TERM:-vt100}" LANG=C.UTF-8 MAKETNU=1 "$@"; }
+
+# KEY=VALUE in a file of shell assignments
+setvar() { # FILE KEY VALUE
+    [ -f "$1" ] || : > "$1"
+    grep -v "^$2=" "$1" > "$1.new" || true
+    printf '%s="%s"\n' "$2" "$3" >> "$1.new"
+    cat "$1.new" > "$1"; rm -f "$1.new"
+}
+
+identity() {
+    name=$(conf name ""); title=$(conf title "$name"); ver=$(conf version 1); code=$(conf codename "")
+    o="$ROOT/etc/os-release"
+    basever=$(sed -n 's/^VERSION_ID=//p' "$o" | tr -d '"')
+    info "$title $ver, on FreeTNU $basever"
+    if [ "$name" != freetnu ]; then
+        setvar "$o" NAME "$title"; setvar "$o" ID "$name"; setvar "$o" ID_LIKE freetnu
+        setvar "$o" PRETTY_NAME "$title $ver${code:+ ($code)}"
+        setvar "$o" VERSION "$ver${code:+ ($code)}"
+        setvar "$o" VERSION_ID "$ver"
+        setvar "$o" FREETNU_VERSION "$basever"
+        if [ -n "$(conf homepage "")" ]; then setvar "$o" HOME_URL "$(conf homepage "")"; fi
+        printf '\033[1;36m%s\033[0m \\r (\\l)\n\n  Live system: log in as %s%s\n  Install with: sudo sysinstall\n\n' "$title" "$(conf user liveuser)" "$(if [ -z "$(conf user_password "")" ]; then echo " (no password)"; fi)" > "$ROOT/etc/issue"
+        sed "s/FreeTNU [0-9][^ ]* \"[^\"]*\"/$(printf '%s' "$title $ver" | sed 's/[&/\\]/\\&/g')/" "$ROOT/etc/motd" > "$ROOT/etc/motd.new"
+        cat "$ROOT/etc/motd.new" > "$ROOT/etc/motd"; rm -f "$ROOT/etc/motd.new"
+    fi
+    if [ -n "$(conf variant "")" ]; then setvar "$o" VARIANT "$(conf variant "")"; fi
+    # system updates replace the base system, and with it the name: off unless
+    # the profile says where they come from
+    c="$ROOT/etc/tnu-update.conf"
+    case "$(conf updates none)" in
+    freetnu) ;;
+    none) sed 's|^Server=.*|Server=|;s|^AutoCheck=.*|AutoCheck=no|' "$c" > "$c.new" && cat "$c.new" > "$c"; rm -f "$c.new" ;;
+    *) u=$(conf updates ""); sed "s|^Server=.*|Server=$u|" "$c" > "$c.new" && cat "$c.new" > "$c"; rm -f "$c.new" ;;
+    esac
+    if [ -n "$(conf hostname "")" ]; then conf hostname "" > "$ROOT/etc/hostname"; echo >> "$ROOT/etc/hostname"; fi
+    if [ -n "$(conf timezone "")" ]; then
+        [ -e "$ROOT/usr/share/zoneinfo/$(conf timezone "")" ] || die "profile.conf: no time zone '$(conf timezone "")'"
+        ln -sfn "/usr/share/zoneinfo/$(conf timezone "")" "$ROOT/etc/localtime"
+    fi
+    if [ -n "$(conf locale "")" ]; then printf 'LANG=%s\n' "$(conf locale "")" > "$ROOT/etc/locale.conf"; fi
+}
+
+accounts() {
+    # the live user keeps its number (1000) and rights under another name
+    u=$(conf user liveuser)
+    old=$(sed -n 's/^user=//p' "$ROOT/etc/freetnu/live" 2> /dev/null); old=${old:-liveuser}
+    if [ "$u" != "$old" ]; then
+        info "user $u"
+        if grep -q "^$u:" "$ROOT/etc/passwd"; then die "profile.conf: the user name '$u' is taken by the system"; fi
+        for f in passwd shadow group bootd/tmpfiles.conf sddm.conf.d/20-live-autologin.conf; do
+            f="$ROOT/etc/$f"; [ -f "$f" ] || continue
+            sed "s/^$old:/$u:/;s/\([:,]\)$old\([:,]\)/\1$u\2/g;s/\([:,]\)$old\$/\1$u/;s|/home/$old\([^A-Za-z0-9_-]\)|/home/$u\1|g;s/^User=$old\$/User=$u/" "$f" > "$WORK/f" && cat "$WORK/f" > "$f"
+        done
+        if [ -d "$ROOT/home/$old" ]; then mv "$ROOT/home/$old" "$ROOT/home/$u"; fi
+        mkdir -p "$ROOT/etc/freetnu"; echo "user=$u" > "$ROOT/etc/freetnu/live"
+    fi
+    if [ -n "$(conf user_password "")" ]; then printf '%s:%s\n' "$u" "$(conf user_password "")" | inside chpasswd || die "cannot set the password of $u"; fi
+    if [ -n "$(conf root_password "")" ]; then printf 'root:%s\n' "$(conf root_password "")" | inside chpasswd || die "cannot set the password of root"; fi
+}
+
+packages() {
+    add=""; del=""
+    for p in $(list "$PROFILE/packages"); do case "$p" in -*) del="$del ${p#-}" ;; *) add="$add $p" ;; esac; done
+    if [ -n "$REPO" ]; then
+        info "repository: $REPO"
+        cp "$ROOT/etc/tpkg/sources.list" "$WORK/sources.list"
+        echo "$REPO" > "$ROOT/etc/tpkg/sources.list"
+    fi
+    if [ -n "$del" ]; then
+        info "removing:$del"
+        inside tpkg remove -y $del || die "could not remove:$del"
+    fi
+    if [ -n "$add" ]; then
+        inside tpkg update > "$WORK/tpkg.log" 2>&1 || { tail -n 5 "$WORK/tpkg.log"; die "tpkg update failed"; }
+        inside tpkg install -y $add || die "could not install the packages"
+    fi
+    if [ -n "$REPO" ]; then cat "$WORK/sources.list" > "$ROOT/etc/tpkg/sources.list"; fi
+    rm -rf "$ROOT"/var/tpkg/archives/* "$ROOT"/var/cache/tpkg/*
+    # caches of fonts, MIME types and so on are made at the first boot
+    if [ -d "$ROOT/var/tpkg" ]; then echo all > "$ROOT/var/tpkg/triggers-pending"; fi
+}
+
+services() {
+    for s in $(conf services_on ""); do inside bootctl enable "$s" || die "cannot enable $s"; done
+    for s in $(conf services_off ""); do inside bootctl disable "$s" || die "cannot disable $s"; done
+}
+
+permissions() {
+    [ -f "$PROFILE/permissions" ] || return 0
+    sed 's/#.*$//;/^[[:space:]]*$/d' "$PROFILE/permissions" > "$WORK/permissions"
+    while read -r p o m; do
+        [ -e "$ROOT$p" ] || die "permissions: $p is not in the image"
+        inside chown "$o" "$p"; inside chmod "$m" "$p"
+    done < "$WORK/permissions"
+}
+
+boot_menu() {
+    out="$TREE/boot/limine/limine.conf"
+    title=$(conf title "$(conf name "")"); cmd=$(conf cmdline "")
+    if [ -f "$PROFILE/limine.conf" ]; then
+        sed "s|@TITLE@|$title|g;s|@CMDLINE@|$cmd|g" "$PROFILE/limine.conf" > "$out"
+        return
+    fi
+    entry() { printf '\n/%s\n    protocol: limine\n    path: boot():/boot/freetnu\n    module_path: boot():/boot/initrd.tar\n    cmdline: %s\n' "$1" "$2"; }
+    {
+        printf 'timeout: %s\ninterface_branding: %s\ninterface_branding_colour: 6\n' "$(conf timeout 3)" "$title"
+        printf 'term_palette: 000000;f7768e;9ece6a;e0af68;7aa2f7;bb9af7;7dcfff;c0caf5\nterm_background: 000000\nterm_foreground: c0caf5\n'
+        for k in $(conf keymaps us); do entry "$title ($k keyboard)" "init=/sbin/bootd keymap=$k${cmd:+ $cmd}"; first=${first:-$k}; done
+        entry "$title (safe graphics)" "init=/sbin/bootd keymap=$first gfx=safe${cmd:+ $cmd}"
+        entry "$title (rescue shell)" "init=/bin/tsh keymap=$first"
+    } > "$out"
+}
+
+build() {
+    OUT=out; WORK=work; BASE=""; REPO=""; KEEP=0
+    while getopts "o:w:b:r:k" c; do
+        case $c in o) OUT=$OPTARG ;; w) WORK=$OPTARG ;; b) BASE=$OPTARG ;; r) REPO=$OPTARG ;; k) KEEP=1 ;; *) usage; exit 2 ;; esac
+    done
+    check_profile || die "the profile has mistakes"
+    [ "$(id -u)" = 0 ] || die "build needs root: the image has files of root and device-like modes"
+    mkdir -p "$OUT" "$WORK"
+    PROFILE=$(cd "$PROFILE" && pwd); OUT=$(cd "$OUT" && pwd); WORK=$(cd "$WORK" && pwd)
+    CACHE="$WORK/cache"; ROOT="$WORK/root"; TREE="$WORK/iso"
+    [ -e "$WORK/.maketnu" ] || [ -z "$(ls -A "$WORK")" ] || die "$WORK is not empty and not a work directory of maketnu"
+    : > "$WORK/.maketnu"
+    trap 'unmount_all' EXIT
+    trap 'exit 130' INT TERM
+    need curl xorriso tar gzip
+    unmount_all; rm -rf "$ROOT" "$TREE"; mkdir -p "$CACHE" "$ROOT" "$TREE"
+
+    get_base "$BASE"
+    say "Unpacking the base system"
+    xorriso -osirrox on -indev "$ISO" -extract / "$TREE" > "$WORK/xorriso.log" 2>&1 || { tail -n 5 "$WORK/xorriso.log"; die "cannot read $ISO"; }
+    chmod -R u+w "$TREE"
+    for f in boot/freetnu boot/initrd.tar boot/limine/limine-bios.sys boot/limine/limine-bios-cd.bin boot/limine/limine-uefi-cd.bin; do [ -f "$TREE/$f" ] || die "$ISO is not a FreeTNU image (no $f)"; done
+    if gzip -t "$TREE/boot/initrd.tar" 2> /dev/null; then gzip -dc "$TREE/boot/initrd.tar" | tar -xpf - -C "$ROOT"; else tar -xpf "$TREE/boot/initrd.tar" -C "$ROOT"; fi || die "cannot unpack the root file system"
+    rm -f "$TREE/boot/initrd.tar"
+
+    bind /dev "$ROOT/dev"; bind /proc "$ROOT/proc"
+    cp /etc/resolv.conf "$WORK/resolv.conf" 2> /dev/null || : > "$WORK/resolv.conf"
+    [ -e "$ROOT/etc/resolv.conf" ] && cp "$ROOT/etc/resolv.conf" "$WORK/resolv.old"
+    rm -f "$ROOT/etc/resolv.conf"; cp "$WORK/resolv.conf" "$ROOT/etc/resolv.conf"
+
+    if [ -n "$(list "$PROFILE/packages")" ]; then say "Packages"; packages; fi
+    say "Settings"
+    identity
+    accounts
+    if [ -d "$PROFILE/overlay" ]; then
+        say "Files of the profile"
+        (cd "$PROFILE/overlay" && tar -cf - .) | (cd "$ROOT" && tar --no-same-owner -xpf -) || die "cannot copy the overlay"
+    fi
+    services
+    if [ -f "$PROFILE/customize.sh" ]; then
+        say "customize.sh"
+        cp "$PROFILE/customize.sh" "$ROOT/root/customize.sh"
+        inside sh -e /root/customize.sh || die "customize.sh failed"
+        rm -f "$ROOT/root/customize.sh"
+    fi
+    permissions
+    rm -f "$ROOT/etc/resolv.conf"; if [ -e "$WORK/resolv.old" ]; then mv "$WORK/resolv.old" "$ROOT/etc/resolv.conf"; fi
+    # what /etc looks like as shipped: tnu-update keeps what differs from this
+    if [ -f "$ROOT/usr/share/freetnu/etc.sums" ]; then (cd "$ROOT" && find etc -type f | sort | xargs sha256sum) > "$WORK/etc.sums" && cat "$WORK/etc.sums" > "$ROOT/usr/share/freetnu/etc.sums"; fi
+    unmount_all
+
+    say "Packing"
+    n=$(conf name ""); v=$(conf version 1); iso="$OUT/$n-$v-x86_64.iso"
+    tar -cf "$TREE/boot/initrd.tar" -C "$ROOT" . || die "cannot pack the root file system"
+    size=$(wc -c < "$TREE/boot/initrd.tar" | tr -d ' ')
+    how=$(conf compress auto)
+    if [ "$how" = auto ]; then if [ "$size" -gt 536870912 ]; then how=gzip; else how=none; fi; fi
+    if [ "$how" = gzip ]; then gzip -6 -c "$TREE/boot/initrd.tar" > "$TREE/boot/initrd.gz"; mv "$TREE/boot/initrd.gz" "$TREE/boot/initrd.tar"; fi
+    info "root file system: $((size / 1048576)) MiB, compression: $how"
+    boot_menu
+    # the installer knows the medium it started from by the first part
+    label=FREETNU_LIVE_$(printf '%s' "$n" | tr 'a-z.-' 'A-Z__' | cut -c1-19)
+    rm -f "$iso"
+    xorriso -as mkisofs -R -r -J -V "$label" \
+        -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
+        -hfsplus -apm-block-size 2048 \
+        --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+        --protective-msdos-label "$TREE" -o "$iso" > "$WORK/xorriso.log" 2>&1 || { tail -n 8 "$WORK/xorriso.log"; die "xorriso failed"; }
+    # BIOS boot from a USB stick: the loader's first stage in the first sector
+    lim="$ROOT/usr/share/limine/limine"
+    if [ -x "$lim" ]; then "$lim" bios-install "$iso" > "$WORK/limine.log" 2>&1 || { cat "$WORK/limine.log"; die "limine bios-install failed"; }
+    else warn "no limine program in the base: the image starts from a USB stick on UEFI only"; fi
+    (cd "$OUT" && sha256sum "$(basename "$iso")" > "$(basename "$iso").sha256")
+    if [ $KEEP = 0 ]; then rm -rf "$ROOT" "$TREE"; fi
+    say "Done: $iso ($(du -h "$iso" | cut -f1))"
+    info "Try it:  qemu-system-x86_64 -m 2G -cdrom $iso"
+    info "USB:     dd if=$iso of=/dev/DISK bs=4M"
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case "$cmd" in
+init)
+    [ $# -ge 1 ] || { usage; exit 2; }
+    dir=$1; shift; from=minimal
+    while getopts "p:" c; do case $c in p) from=$OPTARG ;; *) usage; exit 2 ;; esac; done
+    l=$(lib); [ -d "$l/profiles/$from" ] || die "no profile '$from' ($me profiles lists them)"
+    [ ! -e "$dir" ] || [ -z "$(ls -A "$dir")" ] || die "$dir exists and is not empty"
+    mkdir -p "$dir"; cp -R "$l/profiles/$from/." "$dir/"
+    say "$dir: a copy of '$from'"
+    info "edit $dir/profile.conf and $dir/packages, then: $me build $dir"
+    ;;
+check) [ $# = 1 ] || { usage; exit 2; }; PROFILE=$1; check_profile || exit 1; say "$1: no mistakes found" ;;
+build) [ $# -ge 1 ] || { usage; exit 2; }; PROFILE=$1; shift; build "$@" ;;
+profiles) l=$(lib); for d in "$l"/profiles/*/; do n=$(basename "$d"); PROFILE=$d; printf '%-12s %s\n' "$n" "$(sed -n 's/^# //p' "$d/profile.conf" | head -n 1)"; done ;;
+version | --version | -V) echo "maketnu $VERSION" ;;
+help | --help | -h) usage ;;
+*) usage; exit 2 ;;
+esac
