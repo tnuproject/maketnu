@@ -8,7 +8,7 @@
 # BSD 2-Clause license, see LICENSE.
 set -eu
 
-VERSION=1.0.0
+VERSION=1.0.1
 RELEASES=${MAKETNU_RELEASES:-https://github.com/tnuproject/freetnu/releases}
 LIB=${MAKETNU_LIB:-}
 me=$(basename "$0")
